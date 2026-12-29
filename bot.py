@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib import request, error
 import queue, threading, subprocess, tempfile
+import hashlib
 
 def generate(question):
     root = Path(__file__).resolve().parent / 'AI'
@@ -56,7 +57,7 @@ def call(method, **params):
 
 types = dict(photo='фото', video='видео', voice='голосовое', video_note='видеосообщение',
              audio='аудио', animation='анимация', document='файл', sticker='стикер')
-updates = ['message','business_connection','business_message','edited_business_message','deleted_business_messages']
+updates = ['message','edited_message','business_connection','business_message','edited_business_message','deleted_business_messages']
 week = 604800
 
 class Bot:
@@ -71,6 +72,7 @@ class Bot:
         """)
 
         self.jobs = queue.Queue(maxsize=3)
+        self.recent = {}
 
 
     def worker(self):
@@ -78,24 +80,37 @@ class Bot:
             owner, question = self.jobs.get()
             try:
                 try:
+                    print('AI: generating')
                     answer = generate(question)
-                except Exception:
+                    print('AI: generated')
+                except Exception as exc:
+                    print('AI: failed',type(exc).__name__,getattr(exc,'returncode',''))
                     answer = 'Ошибка локальной модели. Проверь папку AI и повтори запрос.'
                 for i in range(0,len(answer),1900):
                     api('sendMessage',chat_id=owner,text='💡 '+answer[i:i+1900],
                         link_preview_options={'is_disabled':True})
+                print('AI: delivered')
             except Exception:
                 print('Не удалось отправить ответ ИИ.')
             finally:
                 self.jobs.task_done()
 
-    def ask(self,m):
-        match = re.fullmatch(r'/ai(?:\s+(.*))?',m.get('text','').strip(),re.S|re.I)
-        if not match:
+    def ask(self,m,direct=False,edited=False):
+        text = (m.get('text') or m.get('caption') or '').strip()
+        match = re.fullmatch(r'/ai(?:\s+(.*))?',text,re.S|re.I)
+        if not match and (not direct or edited or not text or text.startswith('/')):
             return
-        question = (match[1] or '').strip()
+        question = (match[1] or '').strip() if match else text
+        origin = 'direct' if direct else 'business'
+        print('AI:',origin,'edit' if edited else 'new','question' if question else 'empty')
         if not question:
-            return self.send('Пример команды — /ai Как вежливо перенести встречу?')
+            if not edited:
+                self.send('Получил /ai без вопроса. Напиши вопрос прямо сюда обычным текстом.')
+            return
+        key = (origin,m['chat']['id'],m['message_id'])
+        digest = hashlib.sha256(question.encode()).digest()
+        if self.recent.get(key)==digest:
+            return
         reply = m.get('reply_to_message') or {}
         if reply.get('has_protected_content'):
             return self.send('Цитата защищена. Задай вопрос отдельно.')
@@ -106,6 +121,10 @@ class Bot:
             return self.send('Вопрос с цитатой слишком длинный. Сократи текст или выдели фрагмент.')
         try:
             self.jobs.put_nowait((self.get('owner'),question))
+            self.recent[key]=digest
+            if len(self.recent)>256:
+                del self.recent[next(iter(self.recent))]
+            print('AI: queued')
         except queue.Full:
             self.send('Очередь заполнена. Повтори вопрос через минуту.')
 
@@ -131,24 +150,28 @@ class Bot:
 
     def handle(self,u):
         owner = self.get('owner')
-        if m:=u.get('message'):
+        if m:=(u.get('message') or u.get('edited_message')):
             uid = m['chat']['id']
             if m['chat']['type']!='private' or uid!=m.get('from',{}).get('id'):
                 return
             cmd = m.get('text','').strip()
+            if 'edited_message' in u:
+                if owner==uid:
+                    self.ask(m,direct=True,edited=True)
+                return
             if cmd=='/id':
                 api('sendMessage',chat_id=uid,text=f'Твой Telegram ID — {uid}')
             elif owner==uid:
-                if cmd.lower().startswith('/ai'):
-                    self.ask(m)
-                elif cmd=='/clear':
+                if cmd=='/clear':
                     self.db.execute('DELETE FROM cache')
                     self.send('Кэш очищен.')
                 elif cmd in ('/start','/status'):
                     n = self.db.execute('SELECT count(*) FROM cache').fetchone()[0]
                     active = self.db.execute('SELECT 1 FROM links WHERE active=1').fetchone()
                     self.send(('Подключение зарегистрировано.' if active else 'Ожидаю подключения или первого входящего сообщения.')+
-                              f'\nВ кэше за 7 дней — {n}. Для очистки /clear\nЛокальный ИИ — /ai вопрос')
+                              f'\nВ кэше за 7 дней — {n}. Для очистки /clear\nRecall AI v2 — напиши вопрос прямо сюда. В подключённых чатах используй /ai вопрос.')
+                else:
+                    self.ask(m,direct=True)
             return
         if not owner:
             return
@@ -173,8 +196,8 @@ class Bot:
                     self.db.commit()
             return
         sender = m.get('from',{})
-        if sender.get('id')==owner and 'business_message' in u and not m.get('sender_business_bot'):
-            return self.ask(m)
+        if sender.get('id')==owner and not m.get('sender_business_bot'):
+            return self.ask(m,edited='edited_business_message' in u)
         if sender.get('id')!=chat or chat==owner or m.get('sender_business_bot') or m['date']<time.time()-week:
             return
         key = (link,chat,m['message_id'])
